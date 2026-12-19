@@ -1,0 +1,29 @@
+# Traefik "file provider": TLS policy and reusable middlewares (referenced as name@file).
+tls:
+  options:
+    default:
+      minVersion: VersionTLS12          # TLS 1.0/1.1 disabled; TLS 1.3 negotiated when the client supports it
+      cipherSuites:                     # applies to TLS 1.2 only (TLS 1.3 suites are fixed and all strong)
+        - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305
+        - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305
+      curvePreferences: [CurveP521, CurveP384]
+
+http:
+  middlewares:
+    secure-headers:
+      headers:
+        stsSeconds: 31536000
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: same-origin
+        customResponseHeaders:
+          X-Robots-Tag: noindex
+    login-ratelimit:
+      rateLimit:
+        average: 10      # 10 requests per minute per client IP ...
+        period: 1m
+        burst: 10        # ... with a burst of 10

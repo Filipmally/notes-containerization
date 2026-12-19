@@ -1,0 +1,21 @@
+name: validate
+on:
+  push:
+  pull_request:
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fake secrets + env, then render the compose file
+        run: |
+          cp .env.example .env
+          mkdir secrets
+          for s in db_password redis_password app_secret_key app_admin_password grafana_admin_password prometheus.htpasswd; do echo x > "secrets/$s"; done
+          docker compose config -q
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh backup/backup.sh
+      - name: Lint YAML
+        run: |
+          pip install yamllint
+          yamllint -d '{extends: relaxed, rules: {line-length: disable}}' docker-compose.yml traefik prometheus grafana/provisioning

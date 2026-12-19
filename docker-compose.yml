@@ -1,0 +1,288 @@
+# Notes stack: Traefik (TLS) -> Flask app -> PostgreSQL + Redis, monitored by Prometheus + Grafana.
+# Start: ./scripts/init.sh <domain> <email>  &&  docker compose up -d
+
+name: notes
+
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+networks:
+  proxy:        # everything Traefik may publish
+  monitoring:   # Prometheus <-> targets, Grafana <-> Prometheus (no outside access)
+    internal: true
+  backend:      # data layer: app <-> PostgreSQL/Redis (no outside access)
+    internal: true
+  socket:       # Traefik <-> docker-socket-proxy only
+    internal: true
+
+volumes:
+  pgdata:
+  redisdata:
+  prometheus-data:
+  grafana-data:
+  letsencrypt:
+  backups:
+
+secrets:   # plain files created by scripts/init.sh, mounted read-only at /run/secrets/<name>
+  db_password:            {file: ./secrets/db_password}
+  redis_password:         {file: ./secrets/redis_password}
+  app_secret_key:         {file: ./secrets/app_secret_key}
+  app_admin_password:     {file: ./secrets/app_admin_password}
+  grafana_admin_password: {file: ./secrets/grafana_admin_password}
+  prometheus_htpasswd:    {file: ./secrets/prometheus.htpasswd}
+
+services:
+  # ------------------------------------------------------------------ edge
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    <<: *hardening
+    environment:
+      CONTAINERS: 1          # Traefik only needs read access to the container list
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [socket]
+    read_only: true
+    tmpfs: [/run]
+
+  traefik:
+    image: traefik:v3.2
+    <<: *hardening
+    cap_add: [NET_BIND_SERVICE]
+    depends_on: [socket-proxy]
+    command:
+      - --global.checknewversion=false
+      - --global.sendanonymoususage=false
+      - --log.level=INFO
+      - --ping=true
+      - --accesslog=true
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=notes_proxy
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.metrics.address=:8082
+      - --metrics.prometheus=true
+      - --metrics.prometheus.entrypoint=metrics
+      - --certificatesresolvers.le.acme.email=${LE_EMAIL:?set LE_EMAIL in .env}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.caserver=${LE_CA_SERVER:-https://acme-v02.api.letsencrypt.org/directory}
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - letsencrypt:/letsencrypt
+    secrets: [prometheus_htpasswd]
+    networks: [proxy, socket, monitoring]
+    read_only: true
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  # ------------------------------------------------------------------- app
+  init:   # one-shot: applies schema.sql and creates/resets the admin user, then exits
+    image: ${APP_IMAGE:?set APP_IMAGE in .env}
+    command: ["app.py", "init"]
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment: &appenv
+      DB_HOST: postgres
+      REDIS_HOST: redis
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      SECRET_KEY_FILE: /run/secrets/app_secret_key
+      APP_ADMIN_PASSWORD_FILE: /run/secrets/app_admin_password
+    secrets: [db_password, redis_password, app_secret_key, app_admin_password]
+    networks: [backend]
+
+  app:
+    image: ${APP_IMAGE}
+    <<: *hardening
+    read_only: true
+    tmpfs: [/tmp]   # gunicorn writes worker heartbeat files to /tmp; the root fs is read-only
+    depends_on:
+      init:  {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    environment: *appenv
+    secrets: [db_password, redis_password, app_secret_key, app_admin_password]
+    networks: [proxy, backend, monitoring]
+    labels:
+      traefik.enable: "true"
+      traefik.http.services.app.loadbalancer.server.port: "8000"
+      # all pages EXCEPT /metrics (internal only, scraped by Prometheus over the monitoring network)
+      traefik.http.routers.app.rule: Host(`${DOMAIN}`) && !Path(`/metrics`)
+      traefik.http.routers.app.priority: "10"
+      traefik.http.routers.app.entrypoints: websecure
+      traefik.http.routers.app.tls.certresolver: ${CERT_RESOLVER:-le}
+      traefik.http.routers.app.middlewares: secure-headers@file
+      # login page: stricter rate limit (in addition to the Redis limiter inside the app)
+      traefik.http.routers.app-login.rule: Host(`${DOMAIN}`) && Path(`/login`)
+      traefik.http.routers.app-login.priority: "200"
+      traefik.http.routers.app-login.entrypoints: websecure
+      traefik.http.routers.app-login.tls.certresolver: ${CERT_RESOLVER:-le}
+      traefik.http.routers.app-login.middlewares: login-ratelimit@file,secure-headers@file
+      traefik.http.routers.app-login.service: app
+
+  # ------------------------------------------------------------------ data
+  postgres:
+    image: postgres:16-alpine
+    <<: *hardening
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]   # needed by the image entrypoint
+    environment:
+      POSTGRES_USER: notes
+      POSTGRES_DB: notes
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notes -d notes"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    <<: *hardening
+    user: redis
+    # password comes from the secret file; config is generated in tmpfs at start
+    entrypoint: ["sh", "-c"]
+    command:
+      - >
+        printf 'requirepass %s\nmaxmemory 64mb\nmaxmemory-policy allkeys-lru\nappendonly yes\n'
+        "$$(cat /run/secrets/redis_password)" > /tmp/redis.conf
+        && exec redis-server /tmp/redis.conf
+    secrets: [redis_password]
+    volumes:
+      - redisdata:/data
+    tmpfs: [/tmp]
+    read_only: true
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/secrets/redis_password) redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backup:   # periodic pg_dump into the "backups" volume, old dumps are deleted
+    image: postgres:16-alpine
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      PGHOST: postgres
+      PGUSER: notes
+      PGDATABASE: notes
+      BACKUP_INTERVAL: ${BACKUP_INTERVAL:-86400}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-7}
+    entrypoint: ["sh", "/backup.sh"]
+    secrets: [db_password]
+    volumes:
+      - ./backup/backup.sh:/backup.sh:ro
+      - backups:/backups
+    networks: [backend]
+
+  # ------------------------------------------------------------ monitoring
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    <<: *hardening
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.external-url=https://${DOMAIN}/prometheus/
+      - --web.route-prefix=/prometheus/
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring, proxy]
+    read_only: true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/prometheus/-/healthy"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    labels:
+      traefik.enable: "true"
+      traefik.http.services.prometheus.loadbalancer.server.port: "9090"
+      traefik.http.routers.prometheus.rule: Host(`${DOMAIN}`) && PathPrefix(`/prometheus`)
+      traefik.http.routers.prometheus.priority: "100"
+      traefik.http.routers.prometheus.entrypoints: websecure
+      traefik.http.routers.prometheus.tls.certresolver: ${CERT_RESOLVER:-le}
+      # Prometheus has no login of its own -> HTTP basic auth at the edge
+      traefik.http.middlewares.prom-auth.basicauth.usersfile: /run/secrets/prometheus_htpasswd
+      traefik.http.routers.prometheus.middlewares: prom-auth,secure-headers@file
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    <<: *hardening
+    user: "65534:65534"
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --collector.disable-defaults
+      - --collector.cpu
+      - --collector.meminfo
+      - --collector.filesystem
+      - --collector.loadavg
+    volumes:
+      - /:/host:ro,rslave
+    networks: [monitoring]
+    read_only: true
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    <<: *hardening
+    environment:
+      GF_SERVER_ROOT_URL: https://${DOMAIN}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    secrets: [grafana_admin_password]
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+    depends_on:
+      prometheus: {condition: service_healthy}
+    networks: [proxy, monitoring]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    labels:
+      traefik.enable: "true"
+      traefik.http.services.grafana.loadbalancer.server.port: "3000"
+      traefik.http.routers.grafana.rule: Host(`${DOMAIN}`) && PathPrefix(`/grafana`)
+      traefik.http.routers.grafana.priority: "100"
+      traefik.http.routers.grafana.entrypoints: websecure
+      traefik.http.routers.grafana.tls.certresolver: ${CERT_RESOLVER:-le}
+      traefik.http.routers.grafana.middlewares: secure-headers@file
