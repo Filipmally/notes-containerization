@@ -71,7 +71,7 @@ docker compose ps                     # wait until everything is "healthy"
 sed -i 's|^LE_CA_SERVER=.*|LE_CA_SERVER=https://acme-v02.api.letsencrypt.org/directory|' .env
 docker compose stop traefik && docker volume rm notes_letsencrypt && docker compose up -d traefik
 
-# 4. verify
+# 4. verify (wait until `docker compose ps` shows everything healthy, Traefik only routes to healthy containers)
 ./scripts/smoke-test.sh notes.example.org
 ```
 
