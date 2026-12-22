@@ -19,4 +19,9 @@ check "grafana login page"            200 "$("${CURL[@]}" "https://$HOST/grafana
 if curl -s -o /dev/null --max-time 10 -k --tls-max 1.1 "https://$HOST/" 2>/dev/null; then
   echo "FAIL  TLS 1.1 accepted"; fail=1; else echo "PASS  TLS 1.1 refused"; fi
 
-[ "$fail" = 0 ] && echo "ALL OK" || { echo "SOME CHECKS FAILED"; exit 1; }
+if [ "$fail" = 0 ]; then
+  echo "ALL OK"
+else
+  echo "SOME CHECKS FAILED"
+  exit 1
+fi
